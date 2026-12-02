@@ -1,12 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { api } from './api';
 import {
-  LogFilterParams,
   PaginatedLogs,
   SystemLog,
   SystemLogLevel,
   SystemLogMetrics,
 } from './logs-monitoring.types';
+
+const pageSize = 15;
 
 export function LogsMonitoringPage() {
   const [logs, setLogs] = useState<PaginatedLogs | null>(null);
@@ -16,6 +17,9 @@ export function LogsMonitoringPage() {
   const [simulating, setSimulating] = useState(false);
   const [simulationResult, setSimulationResult] = useState<string | null>(null);
   const [selectedLog, setSelectedLog] = useState<SystemLog | null>(null);
+  const filterId = useId();
+  const appliedFilters = useRef(new URLSearchParams());
+  const latestLogsRequest = useRef(0);
 
   // Filtros
   const [search, setSearch] = useState('');
@@ -24,8 +28,7 @@ export function LogsMonitoringPage() {
   const [context, setContext] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
-  const [page, setPage] = useState(1);
-  const limit = 15;
+  const page = logs?.meta.page ?? 1;
 
   const fetchMetrics = async () => {
     setLoadingMetrics(true);
@@ -39,37 +42,38 @@ export function LogsMonitoringPage() {
     }
   };
 
-  const fetchLogs = async (currentPage = page) => {
+  const fetchLogs = useCallback(async (currentPage: number) => {
+    const request = ++latestLogsRequest.current;
+    const queryParams = new URLSearchParams(appliedFilters.current);
+    queryParams.set('page', String(currentPage));
+    queryParams.set('limit', String(pageSize));
     setLoading(true);
     try {
-      const queryParams = new URLSearchParams();
-      queryParams.set('page', String(currentPage));
-      queryParams.set('limit', String(limit));
-      if (search) queryParams.set('search', search);
-      if (level) queryParams.set('level', level);
-      if (errorCode) queryParams.set('errorCode', errorCode);
-      if (context) queryParams.set('context', context);
-      if (startDate) queryParams.set('startDate', new Date(startDate).toISOString());
-      if (endDate) queryParams.set('endDate', new Date(endDate).toISOString());
-
       const data = await api.get<PaginatedLogs>(`/logs?${queryParams.toString()}`);
-      setLogs(data);
+      if (request === latestLogsRequest.current) setLogs(data);
     } catch (err) {
       console.error('Falha ao buscar logs:', err);
     } finally {
-      setLoading(false);
+      if (request === latestLogsRequest.current) setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchMetrics();
-    fetchLogs(1);
-  }, []);
+    void fetchMetrics();
+    void fetchLogs(1);
+  }, [fetchLogs]);
 
   const handleApplyFilters = (e: React.FormEvent) => {
     e.preventDefault();
-    setPage(1);
-    fetchLogs(1);
+    const filters = new URLSearchParams();
+    if (search) filters.set('search', search);
+    if (level) filters.set('level', level);
+    if (errorCode) filters.set('errorCode', errorCode);
+    if (context) filters.set('context', context);
+    if (startDate) filters.set('startDate', new Date(startDate).toISOString());
+    if (endDate) filters.set('endDate', new Date(endDate).toISOString());
+    appliedFilters.current = filters;
+    void fetchLogs(1);
   };
 
   const handleClearFilters = () => {
@@ -79,10 +83,8 @@ export function LogsMonitoringPage() {
     setContext('');
     setStartDate('');
     setEndDate('');
-    setPage(1);
-    setTimeout(() => {
-      fetchLogs(1);
-    }, 0);
+    appliedFilters.current = new URLSearchParams();
+    void fetchLogs(1);
   };
 
   const handleSimulate = async (type: 'conflict' | 'not-found' | 'database' | 'crash', repeat = 1) => {
@@ -130,8 +132,8 @@ export function LogsMonitoringPage() {
         <button
           className="secondary"
           onClick={() => {
-            fetchMetrics();
-            fetchLogs(page);
+            void fetchMetrics();
+            void fetchLogs(page);
           }}
           disabled={loading || loadingMetrics}
           style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', padding: '0.6rem 1rem' }}
@@ -335,8 +337,9 @@ export function LogsMonitoringPage() {
         </h2>
         <form onSubmit={handleApplyFilters} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem', alignItems: 'flex-end' }}>
           <div>
-            <label style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.35rem' }}>Palavra-chave / Descrição</label>
+            <label htmlFor={`${filterId}-search`} style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.35rem' }}>Palavra-chave / Descrição</label>
             <input
+              id={`${filterId}-search`}
               type="text"
               placeholder="Ex: banco, produto, duplicado..."
               value={search}
@@ -346,8 +349,9 @@ export function LogsMonitoringPage() {
           </div>
 
           <div>
-            <label style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.35rem' }}>Nível de Criticidade</label>
+            <label htmlFor={`${filterId}-level`} style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.35rem' }}>Nível de Criticidade</label>
             <select
+              id={`${filterId}-level`}
               value={level}
               onChange={(e) => setLevel(e.target.value)}
               style={{ width: '100%', padding: '0.5rem', borderRadius: '6px', border: '1px solid #d1d5db' }}
@@ -361,8 +365,9 @@ export function LogsMonitoringPage() {
           </div>
 
           <div>
-            <label style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.35rem' }}>Código do Erro</label>
+            <label htmlFor={`${filterId}-error-code`} style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.35rem' }}>Código do Erro</label>
             <input
+              id={`${filterId}-error-code`}
               type="text"
               placeholder="Ex: PRODUCT_NOT_FOUND"
               value={errorCode}
@@ -372,8 +377,9 @@ export function LogsMonitoringPage() {
           </div>
 
           <div>
-            <label style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.35rem' }}>Classe / Origem</label>
+            <label htmlFor={`${filterId}-context`} style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.35rem' }}>Classe / Origem</label>
             <input
+              id={`${filterId}-context`}
               type="text"
               placeholder="Ex: ProductsController"
               value={context}
@@ -383,8 +389,9 @@ export function LogsMonitoringPage() {
           </div>
 
           <div>
-            <label style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.35rem' }}>Data/Hora Início</label>
+            <label htmlFor={`${filterId}-start`} style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.35rem' }}>Data/Hora Início</label>
             <input
+              id={`${filterId}-start`}
               type="datetime-local"
               value={startDate}
               onChange={(e) => setStartDate(e.target.value)}
@@ -393,8 +400,9 @@ export function LogsMonitoringPage() {
           </div>
 
           <div>
-            <label style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.35rem' }}>Data/Hora Fim</label>
+            <label htmlFor={`${filterId}-end`} style={{ display: 'block', fontSize: '0.85rem', marginBottom: '0.35rem' }}>Data/Hora Fim</label>
             <input
+              id={`${filterId}-end`}
               type="datetime-local"
               value={endDate}
               onChange={(e) => setEndDate(e.target.value)}
@@ -496,11 +504,7 @@ export function LogsMonitoringPage() {
             <button
               type="button"
               className="secondary"
-              onClick={() => {
-                const prev = Math.max(page - 1, 1);
-                setPage(prev);
-                fetchLogs(prev);
-              }}
+              onClick={() => { void fetchLogs(page - 1); }}
               disabled={page <= 1 || loading}
             >
               Anterior
@@ -511,11 +515,7 @@ export function LogsMonitoringPage() {
             <button
               type="button"
               className="secondary"
-              onClick={() => {
-                const next = Math.min(page + 1, logs.meta.totalPages);
-                setPage(next);
-                fetchLogs(next);
-              }}
+              onClick={() => { void fetchLogs(page + 1); }}
               disabled={page >= logs.meta.totalPages || loading}
             >
               Próxima
