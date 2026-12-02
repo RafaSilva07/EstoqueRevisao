@@ -165,7 +165,12 @@ export class SystemLogsRepository {
   }
 
   private applyFilters(qb: SelectQueryBuilder<SystemLogEntity>, query: SystemLogQueryDto): void {
-    if (query.level) {
+    // Literais fixos permitem ao PostgreSQL reconhecer o índice parcial de níveis críticos.
+    if (query.level === 'ERROR') {
+      qb.andWhere("log.level = 'ERROR'");
+    } else if (query.level === 'FATAL') {
+      qb.andWhere("log.level = 'FATAL'");
+    } else if (query.level) {
       qb.andWhere('log.level = :level', { level: query.level });
     }
     if (query.errorCode) {

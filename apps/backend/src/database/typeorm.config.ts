@@ -57,6 +57,7 @@ import { RecentOperationLookup1791504000000 } from './migrations/1791504000000-r
 import { SystemLogEntity } from '../modules/system-logs/entities/system-log.entity';
 import { SystemLogsMonitoring1791590400000 } from './migrations/1791590400000-system-logs-monitoring';
 import { RestrictSystemLogs1791676800000 } from './migrations/1791676800000-restrict-system-logs';
+import { SystemLogsCriticalIndex1791763200000 } from './migrations/1791763200000-system-logs-critical-index';
 
 export const databaseEntities = [
   ShipmentEntity,
@@ -119,6 +120,7 @@ export const databaseMigrations = [
   RecentOperationLookup1791504000000,
   SystemLogsMonitoring1791590400000,
   RestrictSystemLogs1791676800000,
+  SystemLogsCriticalIndex1791763200000,
 ];
 
 export function buildTypeOrmOptions(configService: ConfigService): TypeOrmModuleOptions {
