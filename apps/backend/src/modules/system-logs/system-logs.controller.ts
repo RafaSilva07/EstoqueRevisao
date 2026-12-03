@@ -6,6 +6,7 @@ import {
   ParseUUIDPipe,
   Query,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import { PaginatedResult } from '../../shared/pagination/paginated-result.interface';
 import { AdminGuard } from '../users/admin.guard';
@@ -13,9 +14,12 @@ import { SystemLogEntity } from './entities/system-log.entity';
 import { SystemLogsService } from './system-logs.service';
 import { SystemLogQueryDto } from './dto/system-log-query.dto';
 import { SystemLogMetricsDto } from './dto/system-log-metrics.dto';
+import { SystemLogsQueueInterceptor } from './system-logs-queue.interceptor';
+import { SystemLogsRateGuard } from './system-logs-rate.guard';
 
 @Controller('logs')
-@UseGuards(AdminGuard)
+@UseGuards(AdminGuard, SystemLogsRateGuard)
+@UseInterceptors(SystemLogsQueueInterceptor)
 export class SystemLogsController {
   constructor(private readonly logsService: SystemLogsService) {}
 

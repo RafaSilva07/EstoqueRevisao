@@ -9,6 +9,7 @@ import {
 import { Request, Response } from 'express';
 import { AppLogger } from '../logging/app-logger.service';
 import { SystemLogsService } from '../../modules/system-logs/system-logs.service';
+import { BackpressureException } from './backpressure.exception';
 
 interface ErrorPayload {
   code: string;
@@ -52,7 +53,11 @@ export class GlobalExceptionFilter implements ExceptionFilter {
 
     const eventId = (request as unknown as { requestId?: string }).requestId || new Date().getTime().toString();
 
-    if (status >= 500) {
+    if (exception instanceof BackpressureException) {
+      // Rejeições de capacidade não devem gerar novas gravações no banco.
+      response.setHeader('Retry-After', String(exception.retryAfterSeconds));
+      response.setHeader('Cache-Control', 'no-store');
+    } else if (status >= 500) {
       this.logger.error({
         event: 'unhandled_exception',
         exception,

@@ -10,7 +10,7 @@ import {
 export type SystemLogLevel = 'INFO' | 'WARN' | 'ERROR' | 'FATAL';
 
 @Entity({ name: 'system_logs' })
-@Index('IDX_system_logs_critical_level_timestamp', { synchronize: false })
+@Index('IDX_system_logs_critical_level_timestamp_id', { synchronize: false })
 export class SystemLogEntity {
   @PrimaryColumn('uuid')
   id: string = randomUUID();

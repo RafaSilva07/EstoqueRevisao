@@ -3,11 +3,18 @@ import { DataSource, Repository, SelectQueryBuilder } from 'typeorm';
 import { SystemLogEntity, SystemLogLevel } from './entities/system-log.entity';
 import { SystemLogQueryDto } from './dto/system-log-query.dto';
 
+type LogPage = [SystemLogEntity[], number];
+const cacheTtlMs = 3000;
+const maxCachedPages = 32;
+const maxCachedPageBytes = 64 * 1024;
+
 @Injectable()
 export class SystemLogsRepository {
   private readonly logger = new Logger(SystemLogsRepository.name);
   private readonly memoryBuffer: SystemLogEntity[] = [];
   private readonly maxMemoryLogs = 2000;
+  private readonly pages = new Map<string, { result: LogPage; expiresAt: number }>();
+  private cacheVersion = 0;
   private ormRepository?: Repository<SystemLogEntity>;
 
   constructor(private readonly dataSource: DataSource) {
@@ -34,6 +41,9 @@ export class SystemLogsRepository {
     } catch (error) {
       // Falha esperada caso o banco esteja indisponível (resiliência contra pane de banco)
       this.logger.warn(`Nao foi possivel persistir log no PostgreSQL; log mantido em memoria resiliente. Erro: ${(error as Error)?.message}`);
+    } finally {
+      this.cacheVersion += 1;
+      this.pages.clear();
     }
 
     return log;
@@ -53,23 +63,50 @@ export class SystemLogsRepository {
     return this.memoryBuffer.find((item) => item.id === id) ?? null;
   }
 
-  async findAndCount(query: SystemLogQueryDto): Promise<[SystemLogEntity[], number]> {
+  async findAndCount(query: SystemLogQueryDto, useCache = true): Promise<LogPage> {
+    const key = useCache ? this.pageKey(query) : undefined;
+    if (key !== undefined) {
+      const cached = this.pages.get(key);
+      if (cached && cached.expiresAt > Date.now()) return cached.result;
+      this.pages.delete(key);
+    }
+    const version = this.cacheVersion;
+
     try {
       const repo = this.getOrmRepository();
       if (repo && this.dataSource.isInitialized) {
         const qb = repo.createQueryBuilder('log');
         this.applyFilters(qb, query);
         qb.orderBy('log.timestamp', 'DESC')
+          .addOrderBy('log.id', 'DESC')
           .skip((query.page - 1) * query.limit)
           .take(query.limit);
 
-        return await qb.getManyAndCount();
+        const result = await qb.getManyAndCount();
+        if (key !== undefined && version === this.cacheVersion) this.cachePage(key, result);
+        return result;
       }
     } catch (err) {
       this.logger.warn(`Consulta SQL falhou, realizando fallback para memoria: ${(err as Error)?.message}`);
     }
 
     return this.findAndCountInMemory(query);
+  }
+
+  private pageKey(query: SystemLogQueryDto): string {
+    return JSON.stringify([
+      query.level, query.errorCode, query.eventId, query.context, query.startDate,
+      query.endDate, query.search, query.page, query.limit,
+    ]);
+  }
+
+  private cachePage(key: string, result: LogPage): void {
+    if (Buffer.byteLength(JSON.stringify(result)) > maxCachedPageBytes) return;
+    if (!this.pages.has(key) && this.pages.size === maxCachedPages) {
+      const oldest = this.pages.keys().next().value;
+      if (oldest !== undefined) this.pages.delete(oldest);
+    }
+    this.pages.set(key, { result, expiresAt: Date.now() + cacheTtlMs });
   }
 
   async countByErrorCode(periodStart?: Date): Promise<Array<{ errorCode: string; count: number; sampleDescription: string; severity: SystemLogLevel; lastOccurrence: Date }>> {
@@ -230,7 +267,7 @@ export class SystemLogsRepository {
       );
     }
 
-    filtered.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    filtered.sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime() || b.id.localeCompare(a.id));
 
     const total = filtered.length;
     const start = (query.page - 1) * query.limit;

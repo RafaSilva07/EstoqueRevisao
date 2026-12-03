@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
-import { api } from './api';
+import { api, ApiError } from './api';
 import { LogsMonitoringPage } from './LogsMonitoringPage';
 
 afterEach(() => vi.restoreAllMocks());
@@ -13,15 +13,20 @@ it('pagina pelos filtros aplicados e limpa a consulta voltando à primeira pági
   document.body.append(host);
   const root = createRoot(host);
   const requests: URLSearchParams[] = [];
+  let rejectNextList = false;
   vi.spyOn(api, 'get').mockImplementation((path) => {
     if (path === '/logs/metrics') return Promise.resolve(null);
     const { searchParams } = new URL(path, 'http://localhost');
     requests.push(searchParams);
+    if (rejectNextList) {
+      rejectNextList = false;
+      return Promise.reject(new ApiError('O monitoramento está ocupado.', 'LOGS_READ_QUEUE_FULL', undefined, 503));
+    }
     return Promise.resolve({ items: [], meta: { page: Number(searchParams.get('page')), limit: 15, total: 45, totalPages: 3 } });
   });
 
   const click = (label: string) => act(async () => {
-    Array.from(host.querySelectorAll('button')).find((button) => button.textContent?.trim() === label)!.click();
+    Array.from(host.querySelectorAll('button')).find((button) => button.textContent?.trim().endsWith(label))!.click();
     await Promise.resolve();
   });
 
@@ -56,6 +61,14 @@ it('pagina pelos filtros aplicados e limpa a consulta voltando à primeira pági
     await click('Filtrar');
     expect(Object.fromEntries(requests.at(-1)!)).toEqual({ page: '1', limit: '15', level: 'FATAL' });
     expect(host.textContent).toContain('Página 1 de 3');
+    rejectNextList = true;
+    await click('Próxima');
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe('O monitoramento está ocupado.');
+    expect(host.textContent).toContain('Página 1 de 3');
+    await click('Atualizar Dados');
+    expect(Object.fromEntries(requests.at(-1)!)).toEqual({ page: '2', limit: '15', level: 'FATAL' });
+    expect(host.textContent).toContain('Página 2 de 3');
+    expect(host.querySelector('[role="alert"]')).toBeNull();
   } finally {
     act(() => root.unmount());
     host.remove();

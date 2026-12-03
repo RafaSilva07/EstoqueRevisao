@@ -1,7 +1,9 @@
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { arch, cpus, platform } from 'node:os';
+import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { ConfigService } from '@nestjs/config';
 import { AdvancedConsoleLogger, DataSource } from 'typeorm';
@@ -11,14 +13,14 @@ import { SystemLogQueryDto } from '../../src/modules/system-logs/dto/system-log-
 import { SystemLogEntity } from '../../src/modules/system-logs/entities/system-log.entity';
 import { SystemLogsRepository } from '../../src/modules/system-logs/system-logs.repository';
 import { SystemLogsService } from '../../src/modules/system-logs/system-logs.service';
-import { PaginatedResult } from '../../src/shared/pagination/paginated-result.interface';
+import { paginate, PaginatedResult } from '../../src/shared/pagination/paginated-result.interface';
 
 const rows = 500_000;
 const warmup = 6;
 const repetitions = 40;
 const limit = 15;
 const oldIndex = 'IDX_system_logs_level';
-const newIndex = 'IDX_system_logs_critical_level_timestamp';
+const newIndex = 'IDX_system_logs_critical_level_timestamp_id';
 const migrationName = 'SystemLogsCriticalIndex1791763200000';
 const cutoff = '2026-03-01T00:00:00.000Z';
 
@@ -60,6 +62,10 @@ class QueryRecorder extends AdvancedConsoleLogger {
 
   override logQuery(sql: string, parameters: unknown[] = []): void {
     this.statements?.push({ sql, parameters });
+  }
+
+  override logMigration(message: string): void {
+    console.error(message);
   }
 }
 
@@ -112,11 +118,18 @@ async function inspectSchema(db: DataSource, expectCriticalIndex: boolean): Prom
 }
 
 async function measure(db: DataSource, recorder: QueryRecorder): Promise<ScenarioMeasurement[]> {
-  const service = new SystemLogsService(new SystemLogsRepository(db), new ConfigService());
+  const repository = new SystemLogsRepository(db);
+  // A assinatura também aceita a implementação da develop, que sempre consulta sem cache.
+  const findPage: (query: SystemLogQueryDto, useCache: boolean) => Promise<[SystemLogEntity[], number]> =
+    repository.findAndCount.bind(repository);
+  async function queryLogs(query: SystemLogQueryDto): Promise<PaginatedResult<SystemLogEntity>> {
+    const [items, total] = await findPage(query, false);
+    return paginate(items, total, query.page, query.limit);
+  }
   const results = [];
   for (const { name, query, total } of scenarios) {
     recorder.statements = [];
-    const response = await service.queryLogs(query);
+    const response = await queryLogs(query);
     const statements = recorder.statements;
     recorder.statements = undefined;
 
@@ -132,11 +145,11 @@ async function measure(db: DataSource, recorder: QueryRecorder): Promise<Scenari
       && (index === 0 || item.timestamp < items[index - 1].timestamp)), name);
     assert(statements.length >= (total === 0 ? 1 : 2), 'Consulta SQL incompleta.');
 
-    for (let sample = 0; sample < warmup; sample += 1) await service.queryLogs(query);
+    for (let sample = 0; sample < warmup; sample += 1) await queryLogs(query);
     const samplesMs = [];
     for (let sample = 0; sample < repetitions; sample += 1) {
       const start = performance.now();
-      await service.queryLogs(query);
+      await queryLogs(query);
       samplesMs.push(performance.now() - start);
     }
 
@@ -160,6 +173,90 @@ async function measure(db: DataSource, recorder: QueryRecorder): Promise<Scenari
   const second = results.find(({ name }) => name === 'error_second_page')!.response.items;
   assert(first.at(-1)!.timestamp > second[0].timestamp, 'As duas páginas devem estar ordenadas e ser distintas.');
   return results;
+}
+
+async function measureRepeatedPage(db: DataSource, recorder: QueryRecorder): Promise<{
+  coldStatements: number; repeatedStatements: number; repetitions: number; samplesMs: number[];
+  medianMs: number; p95Ms: number;
+}> {
+  const service = new SystemLogsService(new SystemLogsRepository(db), new ConfigService());
+  const query = scenarios[1].query;
+  recorder.statements = [];
+  const expected = await service.queryLogs(query);
+  const coldStatements = recorder.statements.length;
+  recorder.statements = [];
+  const samplesMs = [];
+  for (let sample = 0; sample < repetitions; sample += 1) {
+    const started = performance.now();
+    const response = await service.queryLogs(query);
+    samplesMs.push(performance.now() - started);
+    assert.deepEqual(response, expected);
+  }
+  const repeatedStatements = recorder.statements.length;
+  recorder.statements = undefined;
+  return { coldStatements, repeatedStatements, repetitions, samplesMs,
+    medianMs: percentile(samplesMs, 0.50), p95Ms: percentile(samplesMs, 0.95) };
+}
+
+async function verifyConcurrentPrebuild(db: DataSource): Promise<{
+  wrongDefinitionRejected: boolean; lockTimeoutVerified: boolean; concurrentIndexReused: boolean;
+}> {
+  const writer = db.createQueryRunner();
+  try {
+    await writer.startTransaction();
+    await writer.query('LOCK TABLE "system_logs" IN ROW EXCLUSIVE MODE');
+    await assert.rejects(runDeploymentMigrations(db), { code: '55P03' });
+  } finally {
+    if (writer.isTransactionActive) await writer.rollbackTransaction();
+    await writer.release();
+  }
+
+  await db.query(`CREATE INDEX "${newIndex}" ON system_logs (level)`);
+  await assert.rejects(runDeploymentMigrations(db), /definição divergente/);
+  await db.query(`DROP INDEX "${newIndex}"`);
+
+  const sqlFile = resolve(__dirname, '../../../../documentos/scripts/criar_indice_logs_criticos.sql');
+  const session = db.createQueryRunner();
+  try {
+    for (const statement of readFileSync(sqlFile, 'utf8').split(';')) {
+      if (statement.trim()) await session.query(statement);
+    }
+  } finally {
+    await session.release();
+  }
+  const readIndex = (): Promise<Array<{ oid: string }>> =>
+    db.query('SELECT to_regclass(quote_ident($1))::oid::text AS oid', [newIndex]);
+  const before = await readIndex();
+  assert(before[0].oid);
+  assert.deepEqual(await runDeploymentMigrations(db), [migrationName]);
+  assert.deepEqual(await readIndex(), before);
+  return { wrongDefinitionRejected: true, lockTimeoutVerified: true, concurrentIndexReused: true };
+}
+
+async function verifyTies(db: DataSource): Promise<{
+  existingLogs: number; returnedLogs: number; uniqueIds: number; matchesExpectedOrder: boolean;
+}> {
+  const fixture = await db.query<Array<{ id: string }>>(
+    `INSERT INTO system_logs (id, "timestamp", level, event_id, description, context)
+     SELECT md5('empate' || n)::uuid, '2026-03-01T00:00:00Z', 'ERROR',
+            'empate-' || n, 'Registro sintético', 'EmpateFicticio'
+     FROM generate_series(1, 36) AS g(n)
+     RETURNING id`,
+  );
+  const service = new SystemLogsService(new SystemLogsRepository(db), new ConfigService());
+  const ids: string[] = [];
+  for (let page = 1; page <= 3; page += 1) {
+    const result = await service.queryLogs({ page, limit, level: 'ERROR', context: 'EmpateFicticio' });
+    assert.equal(result.meta.total, fixture.length);
+    ids.push(...result.items.map(({ id }) => id));
+  }
+  const expected = fixture.map(({ id }) => id).sort().reverse();
+  return {
+    existingLogs: fixture.length,
+    returnedLogs: ids.length,
+    uniqueIds: new Set(ids).size,
+    matchesExpectedOrder: ids.every((id, position) => id === expected[position]),
+  };
 }
 
 async function main(): Promise<void> {
@@ -202,7 +299,9 @@ async function main(): Promise<void> {
     const before = { schema: await inspectSchema(db, false), results: await measure(db, recorder) };
     const report = { environment, rows, warmup, repetitions, cutoff, before };
     if (baselineOnly) {
-      console.log(JSON.stringify(report, null, 2));
+      const repeatedPage = await measureRepeatedPage(db, recorder);
+      const tiedTimestamps = await verifyTies(db);
+      console.log(JSON.stringify({ ...report, repeatedPage, tiedTimestamps }, null, 2));
       return;
     }
 
@@ -214,13 +313,20 @@ async function main(): Promise<void> {
     assert.deepEqual(await runDeploymentMigrations(db), []);
 
     const after = { schema: await inspectSchema(db, true), results: await measure(db, recorder) };
+    const repeatedPage = await measureRepeatedPage(db, recorder);
+    assert.equal(repeatedPage.repeatedStatements, 0, 'A página aquecida não deve consultar o banco.');
+    const tiedTimestamps = await verifyTies(db);
+    assert.equal(tiedTimestamps.uniqueIds, tiedTimestamps.existingLogs);
+    assert(tiedTimestamps.matchesExpectedOrder, 'Empates devem aparecer em ordem de ID.');
     assert.deepEqual(after.results.map(({ response }) => response), before.results.map(({ response }) => response));
     await db.undoLastMigration();
     await inspectSchema(db, false);
-    assert.deepEqual(await runDeploymentMigrations(db), [migrationName]);
+    const deployment = await verifyConcurrentPrebuild(db);
     await inspectSchema(db, true);
 
-    console.log(JSON.stringify({ ...report, after, migrationMs, rollbackAndReapplyVerified: true }, null, 2));
+    console.log(JSON.stringify({
+      ...report, after, migrationMs, repeatedPage, deployment, tiedTimestamps, rollbackAndReapplyVerified: true,
+    }, null, 2));
   } finally {
     try {
       if (db.isInitialized) await db.destroy();

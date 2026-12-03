@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { api } from './api';
+import { api, ApiError } from './api';
 import {
   PaginatedLogs,
   SystemLog,
@@ -9,17 +9,26 @@ import {
 
 const pageSize = 15;
 
+function requestMessage(error: unknown, fallback: string): string {
+  return error instanceof ApiError && (error.status === 429 || error.status === 503)
+    ? error.message
+    : fallback;
+}
+
 export function LogsMonitoringPage() {
   const [logs, setLogs] = useState<PaginatedLogs | null>(null);
   const [metrics, setMetrics] = useState<SystemLogMetrics | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadingMetrics, setLoadingMetrics] = useState(false);
+  const [logsError, setLogsError] = useState<string | null>(null);
+  const [metricsError, setMetricsError] = useState<string | null>(null);
   const [simulating, setSimulating] = useState(false);
   const [simulationResult, setSimulationResult] = useState<string | null>(null);
   const [selectedLog, setSelectedLog] = useState<SystemLog | null>(null);
   const filterId = useId();
   const appliedFilters = useRef(new URLSearchParams());
   const latestLogsRequest = useRef(0);
+  const requestedPage = useRef(1);
 
   // Filtros
   const [search, setSearch] = useState('');
@@ -32,11 +41,12 @@ export function LogsMonitoringPage() {
 
   const fetchMetrics = async () => {
     setLoadingMetrics(true);
+    setMetricsError(null);
     try {
       const data = await api.get<SystemLogMetrics>('/logs/metrics');
       setMetrics(data);
     } catch (err) {
-      console.error('Falha ao carregar métricas de logs:', err);
+      setMetricsError(requestMessage(err, 'Não foi possível carregar as métricas dos logs.'));
     } finally {
       setLoadingMetrics(false);
     }
@@ -44,15 +54,19 @@ export function LogsMonitoringPage() {
 
   const fetchLogs = useCallback(async (currentPage: number) => {
     const request = ++latestLogsRequest.current;
+    requestedPage.current = currentPage;
     const queryParams = new URLSearchParams(appliedFilters.current);
     queryParams.set('page', String(currentPage));
     queryParams.set('limit', String(pageSize));
     setLoading(true);
+    setLogsError(null);
     try {
       const data = await api.get<PaginatedLogs>(`/logs?${queryParams.toString()}`);
       if (request === latestLogsRequest.current) setLogs(data);
     } catch (err) {
-      console.error('Falha ao buscar logs:', err);
+      if (request === latestLogsRequest.current) {
+        setLogsError(requestMessage(err, 'Não foi possível carregar os logs.'));
+      }
     } finally {
       if (request === latestLogsRequest.current) setLoading(false);
     }
@@ -133,7 +147,7 @@ export function LogsMonitoringPage() {
           className="secondary"
           onClick={() => {
             void fetchMetrics();
-            void fetchLogs(page);
+            void fetchLogs(requestedPage.current);
           }}
           disabled={loading || loadingMetrics}
           style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', padding: '0.6rem 1rem' }}
@@ -142,6 +156,8 @@ export function LogsMonitoringPage() {
           <span>Atualizar Dados</span>
         </button>
       </div>
+
+      {metricsError && <p role="alert">{metricsError}</p>}
 
       {/* Condição de Alerta */}
       {metrics?.alert && (
@@ -423,6 +439,7 @@ export function LogsMonitoringPage() {
 
       {/* Tabela de Logs */}
       <div className="surface" style={{ padding: '1.25rem', borderRadius: '8px', border: '1px solid var(--border-color, #e5e7eb)' }}>
+        {logsError && <p role="alert">{logsError}</p>}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
           <h2 style={{ fontSize: '1.15rem', fontWeight: 600, margin: 0 }}>
             Registros de Logs Estruturados ({logs?.meta.total ?? 0})
@@ -505,7 +522,7 @@ export function LogsMonitoringPage() {
               type="button"
               className="secondary"
               onClick={() => { void fetchLogs(page - 1); }}
-              disabled={page <= 1 || loading}
+              disabled={page <= 1 || loading || Boolean(logsError)}
             >
               Anterior
             </button>
@@ -516,7 +533,7 @@ export function LogsMonitoringPage() {
               type="button"
               className="secondary"
               onClick={() => { void fetchLogs(page + 1); }}
-              disabled={page >= logs.meta.totalPages || loading}
+              disabled={page >= logs.meta.totalPages || loading || Boolean(logsError)}
             >
               Próxima
             </button>

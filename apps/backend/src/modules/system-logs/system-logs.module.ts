@@ -4,12 +4,14 @@ import { SystemLogEntity } from './entities/system-log.entity';
 import { SystemLogsRepository } from './system-logs.repository';
 import { SystemLogsService } from './system-logs.service';
 import { SystemLogsController } from './system-logs.controller';
+import { SystemLogsQueueInterceptor } from './system-logs-queue.interceptor';
+import { SystemLogsRateGuard } from './system-logs-rate.guard';
 
 @Global()
 @Module({
   imports: [TypeOrmModule.forFeature([SystemLogEntity])],
   controllers: [SystemLogsController],
-  providers: [SystemLogsRepository, SystemLogsService],
+  providers: [SystemLogsRepository, SystemLogsService, SystemLogsQueueInterceptor, SystemLogsRateGuard],
   exports: [SystemLogsRepository, SystemLogsService],
 })
 export class SystemLogsModule implements OnModuleInit {
