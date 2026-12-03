@@ -255,6 +255,12 @@ h3 { color: #24495a; font-size: 1rem; }
 .notice-error { border-color: #efbbc2; background: #fff0f2; color: #8b2835; }
 .notice-success { border-color: #addbc8; background: #ebf8f2; color: #155d41; }
 .notice-info { border-color: #b6d9e4; background: #eef8fa; color: #24596b; }
+.logs-reading-notice { flex-wrap: wrap; }
+.logs-reading-notice p { margin: 0; }
+.logs-reading-notice p + p { margin-top: .35rem; }
+.logs-reading-notice button { min-height: 44px; }
+.logs-reading-notice button[aria-disabled="true"] { cursor: not-allowed; opacity: .55; transform: none; }
+.logs-monitoring-container [tabindex]:focus-visible { outline: 3px solid #65bcd1; outline-offset: 2px; }
 .notice-close { min-height: 40px; flex: 0 0 auto; background: transparent; color: inherit; padding: .3rem; font-size: .76rem; text-decoration: underline; }
 .notice-close:hover { background: transparent; }
 .form-panel { margin-bottom: 1rem; }

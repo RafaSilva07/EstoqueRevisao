@@ -9,17 +9,44 @@ import {
 
 const pageSize = 15;
 
-function requestMessage(error: unknown, fallback: string): string {
-  return error instanceof ApiError && (error.status === 429 || error.status === 503)
-    ? error.message
-    : fallback;
+function ReadingNotice({ message, subject, hasData, waitSeconds, loading, onRetry }: {
+  message: string;
+  subject: 'lista de logs' | 'métricas';
+  hasData: boolean;
+  waitSeconds?: number;
+  loading: boolean;
+  onRetry: (button: HTMLButtonElement) => void;
+}) {
+  const waitId = useId();
+  const unavailable = loading || Boolean(waitSeconds);
+  return (
+    <div className="notice notice-error logs-reading-notice">
+      <div>
+        <p role="alert"><strong>{subject === 'métricas' ? 'Métricas' : 'Lista de logs'}.</strong> {message}</p>
+        {hasData && <p>Os últimos dados carregados continuam visíveis.</p>}
+        {waitSeconds && (
+          <p id={waitId}>Aguarde até {waitSeconds} {waitSeconds === 1 ? 'segundo' : 'segundos'} para tentar novamente.</p>
+        )}
+      </div>
+      <button
+        type="button"
+        className="secondary"
+        aria-label={`Tentar novamente — ${subject}`}
+        aria-describedby={waitSeconds ? waitId : undefined}
+        aria-disabled={unavailable}
+        onClick={(event) => { if (!unavailable) onRetry(event.currentTarget); }}
+      >
+        Tentar novamente
+      </button>
+    </div>
+  );
 }
 
 export function LogsMonitoringPage() {
   const [logs, setLogs] = useState<PaginatedLogs | null>(null);
   const [metrics, setMetrics] = useState<SystemLogMetrics | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [loadingMetrics, setLoadingMetrics] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadingMetrics, setLoadingMetrics] = useState(true);
   const [logsError, setLogsError] = useState<string | null>(null);
   const [metricsError, setMetricsError] = useState<string | null>(null);
   const [simulating, setSimulating] = useState(false);
@@ -28,7 +55,12 @@ export function LogsMonitoringPage() {
   const filterId = useId();
   const appliedFilters = useRef(new URLSearchParams());
   const latestLogsRequest = useRef(0);
+  const latestMetricsRequest = useRef(0);
   const requestedPage = useRef(1);
+  const metricsTitle = useRef<HTMLHeadingElement>(null);
+  const logsTitle = useRef<HTMLHeadingElement>(null);
+  const retryUntil = useRef(0);
+  const [retryWait, setRetryWait] = useState<{ until: number; seconds: number }>();
 
   // Filtros
   const [search, setSearch] = useState('');
@@ -39,43 +71,77 @@ export function LogsMonitoringPage() {
   const [endDate, setEndDate] = useState('');
   const page = logs?.meta.page ?? 1;
 
-  const fetchMetrics = async () => {
+  useEffect(() => {
+    if (!retryWait) return;
+    const timer = window.setTimeout(() => setRetryWait(undefined), Math.max(0, retryWait.until - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [retryWait]);
+
+  const requestMessage = useCallback((error: unknown) => {
+    if (!(error instanceof ApiError) || (error.status !== 429 && error.status !== 503)) {
+      return 'Não foi possível carregar os dados.';
+    }
+    const seconds = error.retryAfterSeconds;
+    if (seconds && seconds <= 2_147_483) {
+      const until = Date.now() + seconds * 1000;
+      if (until > retryUntil.current) {
+        retryUntil.current = until;
+        setRetryWait({ until, seconds });
+      }
+    }
+    return error.status === 429
+      ? 'Você atingiu o limite de consultas aos logs.'
+      : 'O monitoramento está ocupado no momento.';
+  }, []);
+
+  const fetchMetrics = useCallback(async (retryButton?: HTMLButtonElement) => {
+    if (Date.now() < retryUntil.current) return;
+    const request = ++latestMetricsRequest.current;
     setLoadingMetrics(true);
-    setMetricsError(null);
     try {
       const data = await api.get<SystemLogMetrics>('/logs/metrics');
-      setMetrics(data);
+      if (request === latestMetricsRequest.current) {
+        if (document.activeElement === retryButton) metricsTitle.current?.focus();
+        setMetrics(data);
+        setMetricsError(null);
+      }
     } catch (err) {
-      setMetricsError(requestMessage(err, 'Não foi possível carregar as métricas dos logs.'));
+      if (request === latestMetricsRequest.current) {
+        setMetricsError(requestMessage(err));
+      }
     } finally {
-      setLoadingMetrics(false);
+      if (request === latestMetricsRequest.current) setLoadingMetrics(false);
     }
-  };
+  }, [requestMessage]);
 
-  const fetchLogs = useCallback(async (currentPage: number) => {
+  const fetchLogs = useCallback(async (currentPage: number, retryButton?: HTMLButtonElement) => {
+    if (Date.now() < retryUntil.current) return;
     const request = ++latestLogsRequest.current;
     requestedPage.current = currentPage;
     const queryParams = new URLSearchParams(appliedFilters.current);
     queryParams.set('page', String(currentPage));
     queryParams.set('limit', String(pageSize));
     setLoading(true);
-    setLogsError(null);
     try {
       const data = await api.get<PaginatedLogs>(`/logs?${queryParams.toString()}`);
-      if (request === latestLogsRequest.current) setLogs(data);
+      if (request === latestLogsRequest.current) {
+        if (document.activeElement === retryButton) logsTitle.current?.focus();
+        setLogs(data);
+        setLogsError(null);
+      }
     } catch (err) {
       if (request === latestLogsRequest.current) {
-        setLogsError(requestMessage(err, 'Não foi possível carregar os logs.'));
+        setLogsError(requestMessage(err));
       }
     } finally {
       if (request === latestLogsRequest.current) setLoading(false);
     }
-  }, []);
+  }, [requestMessage]);
 
   useEffect(() => {
     void fetchMetrics();
     void fetchLogs(1);
-  }, [fetchLogs]);
+  }, [fetchLogs, fetchMetrics]);
 
   const handleApplyFilters = (e: React.FormEvent) => {
     e.preventDefault();
@@ -136,28 +202,39 @@ export function LogsMonitoringPage() {
 
   return (
     <div className="logs-monitoring-container" style={{ padding: '1.5rem', maxWidth: '1400px', margin: '0 auto' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem' }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem' }}>
         <div>
-          <h1 style={{ margin: 0, fontSize: '1.75rem', fontWeight: 600 }}>Gerenciamento e Monitoramento de Logs</h1>
-          <p style={{ margin: '0.25rem 0 0', color: 'var(--color-text-muted, #666)' }}>
+          <h1 ref={metricsTitle} tabIndex={-1} style={{ margin: 0, fontSize: '1.75rem', fontWeight: 600 }}>Gerenciamento e Monitoramento de Logs</h1>
+          <p className="page-description" style={{ margin: '0.25rem 0 0' }}>
             Observabilidade contínua de eventos, falhas esperadas/inesperadas, métricas e alertas em tempo real.
           </p>
         </div>
         <button
+          type="button"
           className="secondary"
           onClick={() => {
             void fetchMetrics();
             void fetchLogs(requestedPage.current);
           }}
-          disabled={loading || loadingMetrics}
+          disabled={loading || loadingMetrics || Boolean(retryWait)}
           style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', padding: '0.6rem 1rem' }}
         >
-          <span>🔄</span>
+          <span aria-hidden="true">🔄</span>
           <span>Atualizar Dados</span>
         </button>
       </div>
 
-      {metricsError && <p role="alert">{metricsError}</p>}
+      {metricsError && (
+        <ReadingNotice
+          message={metricsError}
+          subject="métricas"
+          hasData={Boolean(metrics)}
+          waitSeconds={retryWait?.seconds}
+          loading={loadingMetrics}
+          onRetry={(button) => { void fetchMetrics(button); }}
+        />
+      )}
+      {loadingMetrics && !metrics && <p role="status">Carregando métricas dos logs...</p>}
 
       {/* Condição de Alerta */}
       {metrics?.alert && (
@@ -195,36 +272,36 @@ export function LogsMonitoringPage() {
       )}
 
       {/* Cards de Métricas */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem', marginBottom: '1.5rem' }}>
+      {metrics && <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem', marginBottom: '1.5rem' }}>
         <div className="surface" style={{ padding: '1rem', borderRadius: '8px', border: '1px solid var(--border-color, #e5e7eb)' }}>
           <div style={{ fontSize: '0.85rem', color: '#6b7280' }}>Total de Eventos</div>
-          <div style={{ fontSize: '1.8rem', fontWeight: 700, marginTop: '0.25rem' }}>{metrics?.totalLogs ?? 0}</div>
+          <div style={{ fontSize: '1.8rem', fontWeight: 700, marginTop: '0.25rem' }}>{metrics.totalLogs}</div>
         </div>
         <div className="surface" style={{ padding: '1rem', borderRadius: '8px', border: '1px solid var(--border-color, #e5e7eb)', borderLeft: '4px solid #ef4444' }}>
           <div style={{ fontSize: '0.85rem', color: '#6b7280' }}>Erros Críticos (ERROR/FATAL)</div>
           <div style={{ fontSize: '1.8rem', fontWeight: 700, color: '#ef4444', marginTop: '0.25rem' }}>
-            {(metrics?.countsByLevel.ERROR ?? 0) + (metrics?.countsByLevel.FATAL ?? 0)}
+            {metrics.countsByLevel.ERROR + metrics.countsByLevel.FATAL}
           </div>
         </div>
         <div className="surface" style={{ padding: '1rem', borderRadius: '8px', border: '1px solid var(--border-color, #e5e7eb)', borderLeft: '4px solid #f59e0b' }}>
           <div style={{ fontSize: '0.85rem', color: '#6b7280' }}>Falhas Esperadas (WARN)</div>
           <div style={{ fontSize: '1.8rem', fontWeight: 700, color: '#d97706', marginTop: '0.25rem' }}>
-            {metrics?.countsByLevel.WARN ?? 0}
+            {metrics.countsByLevel.WARN}
           </div>
         </div>
         <div className="surface" style={{ padding: '1rem', borderRadius: '8px', border: '1px solid var(--border-color, #e5e7eb)', borderLeft: '4px solid #3b82f6' }}>
           <div style={{ fontSize: '0.85rem', color: '#6b7280' }}>Eventos Informativos (INFO)</div>
           <div style={{ fontSize: '1.8rem', fontWeight: 700, color: '#2563eb', marginTop: '0.25rem' }}>
-            {metrics?.countsByLevel.INFO ?? 0}
+            {metrics.countsByLevel.INFO}
           </div>
         </div>
         <div className="surface" style={{ padding: '1rem', borderRadius: '8px', border: '1px solid var(--border-color, #e5e7eb)' }}>
           <div style={{ fontSize: '0.85rem', color: '#6b7280' }}>Taxa Geral de Falhas</div>
           <div style={{ fontSize: '1.8rem', fontWeight: 700, marginTop: '0.25rem' }}>
-            {metrics?.errorRatePercentage ?? 0}%
+            {metrics.errorRatePercentage}%
           </div>
         </div>
-      </div>
+      </div>}
 
       {/* Painel de Simulação de Falhas e Alertas */}
       <div className="surface" style={{ padding: '1.25rem', borderRadius: '8px', border: '1px solid var(--border-color, #e5e7eb)', marginBottom: '1.5rem' }}>
@@ -427,10 +504,10 @@ export function LogsMonitoringPage() {
           </div>
 
           <div style={{ display: 'flex', gap: '0.5rem' }}>
-            <button type="submit" className="primary" style={{ flex: 1, padding: '0.55rem' }} disabled={loading}>
+            <button type="submit" className="primary" style={{ flex: 1, padding: '0.55rem' }} disabled={loading || Boolean(retryWait)}>
               Filtrar
             </button>
-            <button type="button" className="secondary" onClick={handleClearFilters} style={{ padding: '0.55rem' }} disabled={loading}>
+            <button type="button" className="secondary" onClick={handleClearFilters} style={{ padding: '0.55rem' }} disabled={loading || Boolean(retryWait)}>
               Limpar
             </button>
           </div>
@@ -439,22 +516,31 @@ export function LogsMonitoringPage() {
 
       {/* Tabela de Logs */}
       <div className="surface" style={{ padding: '1.25rem', borderRadius: '8px', border: '1px solid var(--border-color, #e5e7eb)' }}>
-        {logsError && <p role="alert">{logsError}</p>}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
-          <h2 style={{ fontSize: '1.15rem', fontWeight: 600, margin: 0 }}>
-            Registros de Logs Estruturados ({logs?.meta.total ?? 0})
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+          <h2 ref={logsTitle} tabIndex={-1} style={{ fontSize: '1.15rem', fontWeight: 600, margin: 0 }}>
+            Registros de Logs Estruturados{logs ? ` (${logs.meta.total})` : ''}
           </h2>
-          <div style={{ fontSize: '0.85rem', color: '#6b7280' }}>
-            Página {logs?.meta.page ?? 1} de {logs?.meta.totalPages || 1}
-          </div>
+          {logs && <div style={{ fontSize: '0.85rem', color: 'var(--muted)' }}>Página {page} de {logs.meta.totalPages || 1}</div>}
         </div>
 
-        {loading ? (
-          <div style={{ padding: '2rem', textAlign: 'center', color: '#6b7280' }}>Carregando registros de logs...</div>
-        ) : !logs || logs.items.length === 0 ? (
-          <div style={{ padding: '2rem', textAlign: 'center', color: '#6b7280' }}>Nenhum log encontrado para os filtros selecionados.</div>
-        ) : (
-          <div style={{ overflowX: 'auto' }}>
+        {logsError && (
+          <ReadingNotice
+            message={logsError}
+            subject="lista de logs"
+            hasData={Boolean(logs)}
+            waitSeconds={retryWait?.seconds}
+            loading={loading}
+            onRetry={(button) => { void fetchLogs(requestedPage.current, button); }}
+          />
+        )}
+        {loading && (
+          <div role="status" style={{ padding: '2rem', textAlign: 'center', color: 'var(--muted)' }}>Carregando registros de logs...</div>
+        )}
+        {!loading && !logsError && logs?.items.length === 0 && (
+          <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--muted)' }}>Nenhum log encontrado para os filtros selecionados.</div>
+        )}
+        {logs && logs.items.length > 0 && (
+          <div role="region" aria-label="Tabela de logs" tabIndex={0} style={{ overflowX: 'auto' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.85rem' }}>
               <thead>
                 <tr style={{ borderBottom: '2px solid #e5e7eb', textAlign: 'left', backgroundColor: '#f9fafb' }}>
@@ -475,7 +561,7 @@ export function LogsMonitoringPage() {
                     </td>
                     <td style={{ padding: '0.5rem' }}>
                       <span style={{
-                        padding: '2px 8px', borderRadius: '12px', fontSize: '0.75rem', fontWeight: 700,
+                        padding: '2px 8px', borderRadius: '12px', fontSize: '0.75rem', fontWeight: 700, whiteSpace: 'nowrap',
                         backgroundColor:
                           log.level === 'FATAL' || log.level === 'ERROR' ? '#fee2e2' :
                           log.level === 'WARN' ? '#fef3c7' : '#dbeafe',
@@ -522,7 +608,7 @@ export function LogsMonitoringPage() {
               type="button"
               className="secondary"
               onClick={() => { void fetchLogs(page - 1); }}
-              disabled={page <= 1 || loading || Boolean(logsError)}
+              disabled={page <= 1 || loading || Boolean(logsError) || Boolean(retryWait)}
             >
               Anterior
             </button>
@@ -533,7 +619,7 @@ export function LogsMonitoringPage() {
               type="button"
               className="secondary"
               onClick={() => { void fetchLogs(page + 1); }}
-              disabled={page >= logs.meta.totalPages || loading || Boolean(logsError)}
+              disabled={page >= logs.meta.totalPages || loading || Boolean(logsError) || Boolean(retryWait)}
             >
               Próxima
             </button>

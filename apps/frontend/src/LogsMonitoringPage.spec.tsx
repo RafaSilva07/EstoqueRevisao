@@ -5,9 +5,13 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { api, ApiError } from './api';
 import { LogsMonitoringPage } from './LogsMonitoringPage';
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
 
 it('pagina pelos filtros aplicados e limpa a consulta voltando à primeira página', async () => {
+  vi.useFakeTimers();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   const host = document.createElement('div');
   document.body.append(host);
@@ -20,7 +24,7 @@ it('pagina pelos filtros aplicados e limpa a consulta voltando à primeira pági
     requests.push(searchParams);
     if (rejectNextList) {
       rejectNextList = false;
-      return Promise.reject(new ApiError('O monitoramento está ocupado.', 'LOGS_READ_QUEUE_FULL', undefined, 503));
+      return Promise.reject(new ApiError('O monitoramento está ocupado.', 'LOGS_READ_QUEUE_FULL', undefined, 503, 2));
     }
     return Promise.resolve({ items: [], meta: { page: Number(searchParams.get('page')), limit: 15, total: 45, totalPages: 3 } });
   });
@@ -63,12 +67,64 @@ it('pagina pelos filtros aplicados e limpa a consulta voltando à primeira pági
     expect(host.textContent).toContain('Página 1 de 3');
     rejectNextList = true;
     await click('Próxima');
-    expect(host.querySelector('[role="alert"]')?.textContent).toBe('O monitoramento está ocupado.');
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('O monitoramento está ocupado');
+    expect(host.textContent).toContain('Aguarde até 2 segundos');
+    expect(host.textContent).toContain('Os últimos dados carregados continuam visíveis.');
+    expect(host.textContent).not.toContain('Nenhum log encontrado');
     expect(host.textContent).toContain('Página 1 de 3');
-    await click('Atualizar Dados');
+    const retry = host.querySelector<HTMLButtonElement>('[aria-label="Tentar novamente — lista de logs"]')!;
+    expect(retry.getAttribute('aria-disabled')).toBe('true');
+    const requestCount = requests.length;
+    retry.focus();
+    await click('Tentar novamente');
+    expect(requests).toHaveLength(requestCount);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(retry.getAttribute('aria-disabled')).toBe('false');
+    expect(requests).toHaveLength(requestCount);
+    expect(document.activeElement).toBe(retry);
+    await click('Tentar novamente');
+    expect(document.activeElement?.textContent).toContain('Registros de Logs Estruturados');
     expect(Object.fromEntries(requests.at(-1)!)).toEqual({ page: '2', limit: '15', level: 'FATAL' });
     expect(host.textContent).toContain('Página 2 de 3');
     expect(host.querySelector('[role="alert"]')).toBeNull();
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+  }
+});
+
+it('explica a cota na primeira carga sem exibir métricas ou lista vazia', async () => {
+  vi.useFakeTimers();
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const get = vi.spyOn(api, 'get').mockRejectedValue(
+    new ApiError('Limite de consultas aos logs atingido.', 'LOGS_RATE_LIMITED', undefined, 429, 60),
+  );
+
+  try {
+    await act(async () => {
+      root.render(<LogsMonitoringPage />);
+      await Promise.resolve();
+    });
+    expect(Array.from(host.querySelectorAll('[role="alert"]'), (alert) => alert.textContent)).toEqual([
+      'Métricas. Você atingiu o limite de consultas aos logs.',
+      'Lista de logs. Você atingiu o limite de consultas aos logs.',
+    ]);
+    expect(host.textContent).toContain('Aguarde até 60 segundos');
+    expect(host.textContent).not.toContain('Total de Eventos');
+    expect(host.textContent).not.toContain('Nenhum log encontrado');
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(get).toHaveBeenCalledTimes(2);
+    const retry = host.querySelector<HTMLButtonElement>('[aria-label="Tentar novamente — métricas"]')!;
+    expect(retry.getAttribute('aria-disabled')).toBe('false');
+    await act(async () => {
+      retry.click();
+      await Promise.resolve();
+    });
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(get).toHaveBeenLastCalledWith('/logs/metrics');
   } finally {
     act(() => root.unmount());
     host.remove();

@@ -28,6 +28,19 @@ const json = (value: unknown, status = 200) => new Response(JSON.stringify(value
 const requestPath = (input: string | URL | Request): string =>
   typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 
+describe('Tempo de espera para consultar os logs', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([[429, '47', 47], [503, '2', 2], [503, undefined, undefined]] as const)(
+    'entrega o tempo de Retry-After no erro %s',
+    async (status, retryAfter, retryAfterSeconds) => {
+      const headers = retryAfter ? { 'Retry-After': retryAfter } : undefined;
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{}', { status, headers })));
+      await expect(new ApiClient().get('/logs')).rejects.toMatchObject({ status, retryAfterSeconds });
+    },
+  );
+});
+
 describe('renovação da sessão', () => {
   afterEach(() => vi.unstubAllGlobals());
 

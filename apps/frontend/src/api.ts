@@ -333,7 +333,13 @@ interface ErrorEnvelope {
 }
 
 export class ApiError extends Error {
-  constructor(message: string, readonly code?: string, readonly details?: ConfirmationDetails, readonly status?: number) {
+  constructor(
+    message: string,
+    readonly code?: string,
+    readonly details?: ConfirmationDetails,
+    readonly status?: number,
+    readonly retryAfterSeconds?: number,
+  ) {
     super(message);
   }
 }
@@ -444,7 +450,15 @@ export class ApiClient {
     const response = await this.fetchWithAuth(path, options, authenticated);
     if (!response.ok) {
       const payload = await response.json().catch(() => ({})) as ErrorEnvelope;
-      throw new ApiError(payload.error?.message ?? 'Nao foi possivel concluir a operacao.', payload.error?.code, payload.error?.details, response.status);
+      const retryAfter = response.headers.get('Retry-After') ?? '';
+      const seconds = /^\d+$/.test(retryAfter) ? Number(retryAfter) : Number.NaN;
+      throw new ApiError(
+        payload.error?.message ?? 'Nao foi possivel concluir a operacao.',
+        payload.error?.code,
+        payload.error?.details,
+        response.status,
+        Number.isSafeInteger(seconds) ? seconds : undefined,
+      );
     }
     return response.status === 204 ? undefined as T : response.json() as Promise<T>;
   }

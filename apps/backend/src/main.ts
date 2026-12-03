@@ -24,6 +24,7 @@ async function bootstrap(): Promise<void> {
   app.enableCors({
     origin: new URL(configService.getOrThrow<string>('FRONTEND_URL')).origin,
     credentials: true,
+    exposedHeaders: ['Retry-After'],
   });
   app.useGlobalPipes(
     new ValidationPipe({
